@@ -12,10 +12,10 @@ private final class TempStore {
     let directory: URL
     let store: ClipStore
 
-    init() throws {
+    init(maxImageBytes: Int = Classifier.maxImageBytes) throws {
         directory = FileManager.default.temporaryDirectory.appending(path: "mochi-test-\(UUID().uuidString)", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        store = try ClipStore(directory: directory)
+        store = try ClipStore(directory: directory, maxImageBytes: maxImageBytes)
     }
 
     deinit {
@@ -161,6 +161,25 @@ private func tiff(width: Int, height: Int) throws -> Data {
     #expect(t.imageFiles.count == 2)
 
     try await t.store.delete(id: id)
+    #expect(try await t.store.count() == 0)
+    #expect(t.imageFiles.isEmpty)
+}
+
+/// 存储上限比的是转好的 PNG，不是剪切板上的原始 TIFF。
+@Test func imageLimitAppliesToStoredPNG() async throws {
+    let raw = try tiff(width: 400, height: 300)
+    let t = try TempStore(maxImageBytes: 10_000)
+    #expect(raw.count > 10_000)
+    let snapshot = PasteboardSnapshot(items: [.init(types: [T.tiff], data: [T.tiff: raw])])
+    guard case .inserted = try await t.store.record(snapshot) else { Issue.record("应该是新增"); return }
+    let clip = try #require(try await t.store.list().first)
+    #expect(clip.byteSize <= 10_000)
+}
+
+@Test func imageStillTooLargeAfterConversionIsSkipped() async throws {
+    let t = try TempStore(maxImageBytes: 10)
+    let snapshot = PasteboardSnapshot(items: [.init(types: [T.tiff], data: [T.tiff: try tiff(width: 40, height: 30)])])
+    #expect(try await t.store.record(snapshot) == .skipped(.tooLarge))
     #expect(try await t.store.count() == 0)
     #expect(t.imageFiles.isEmpty)
 }

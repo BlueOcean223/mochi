@@ -47,6 +47,8 @@ public enum RecordResult: Sendable, Equatable {
 public actor ClipStore {
     private let db: Database
     private let imagesDirectory: URL
+    /// 存下来的图片文件的上限，转成 PNG 以后再比。测试里可以调小。
+    private let maxImageBytes: Int
 
     /// 列表行里文本最多存多少个字符；全文另存。
     static let titleLength = 300
@@ -56,7 +58,8 @@ public actor ClipStore {
     /// 记录时就存一张，列表滚动时只解这张小图，不用每次把原图（截图几 MB、照片十几 MB）整张解一遍。
     public static let thumbnailPixels = 96
 
-    public init(directory: URL) throws {
+    public init(directory: URL, maxImageBytes: Int = Classifier.maxImageBytes) throws {
+        self.maxImageBytes = maxImageBytes
         imagesDirectory = directory.appending(path: "images", directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
         db = try Database(path: directory.appending(path: "mochi.sqlite").path)
@@ -153,7 +156,8 @@ public actor ClipStore {
 
         var image: SavedImage?
         if capture.kind == .image, let data = capture.imageData {
-            image = try saveImage(data, type: capture.imageType, name: hash)
+            guard let saved = try saveImage(data, type: capture.imageType, name: hash) else { return .skipped(.tooLarge) }
+            image = saved
         }
         do {
             let id = try db.transaction {
@@ -233,7 +237,8 @@ public actor ClipStore {
     }
 
     /// 图片存成 PNG 文件（截图常见的 TIFF 能小好几倍），数据库里只记文件名。转不了的原样存。
-    private func saveImage(_ data: Data, type: String?, name: String) throws -> SavedImage {
+    /// 存下来的文件超过 `maxImageBytes` 时不存，返回 nil。
+    private func saveImage(_ data: Data, type: String?, name: String) throws -> SavedImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
             throw DatabaseError(message: "图片数据读不出来")
         }
@@ -253,6 +258,7 @@ public actor ClipStore {
                 }
             }
         }
+        guard output.count <= maxImageBytes else { return nil }
         let file = "\(name.prefix(32)).\(ext)"
         try output.write(to: imagesDirectory.appending(path: file), options: .atomic)
         // 小图存不下来不要紧，列表显示时会再生成。

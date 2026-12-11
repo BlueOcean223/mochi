@@ -80,7 +80,11 @@ public enum Classification: Sendable {
 
 public enum Classifier {
     public static let maxTextBytes = 5 << 20
+    /// 存下来的图片文件（一般是转好的 PNG）的上限，由 `ClipStore` 在转换以后检查。
     public static let maxImageBytes = 50 << 20
+    /// 剪切板上图片原始数据的上限。Qt 应用（比如 PixPin）给的是不压缩的 TIFF，1600×12163 的长图就有 58 MB，
+    /// 转成 PNG 只剩几 MB，所以原始数据不能按存下来的上限卡。这个上限只防转换时解码太大的图占太多内存。
+    public static let maxRawImageBytes = 256 << 20
 
     /// 认类型：文件 > 图片 > 文本。
     ///
@@ -106,7 +110,7 @@ public enum Classifier {
             .first { !$0.1.isEmpty }
 
         if let (type, data) = image, text.map(isLink) ?? true {
-            guard data.count <= maxImageBytes else { return .skip(.tooLarge) }
+            guard data.count <= maxRawImageBytes else { return .skip(.tooLarge) }
             return .capture(Capture(kind: .image, imageData: data, imageType: type, sourceBundleID: snapshot.sourceBundleID,
                                     sourceName: snapshot.sourceName, date: snapshot.date))
         }

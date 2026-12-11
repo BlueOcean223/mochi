@@ -97,6 +97,13 @@ private func skipReason(_ snapshot: PasteboardSnapshot) -> SkipReason? {
     #expect(skipReason(.init(items: [item([T.plainText: big])])) == .tooLarge)
 }
 
+/// Qt 应用（比如 PixPin）的长图是不压缩的 TIFF，原始数据超过存储上限也要记，存的时候转成 PNG 再比大小。
+@Test func rawImageOverStoredLimitIsStillCaptured() throws {
+    let big = Data(count: Classifier.maxImageBytes + 1)
+    let c = try capture(.init(items: [item([T.tiff: big])]))
+    #expect(c.kind == .image)
+}
+
 @Test func sameTextSameHashRegardlessOfFormat() throws {
     let a = try capture(.init(items: [item([T.plainText: utf8("same")])]))
     let b = try capture(.init(items: [item([T.plainText: utf8("same"), T.html: utf8("<i>same</i>")])]))
