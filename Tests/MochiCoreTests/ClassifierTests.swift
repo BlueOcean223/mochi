@@ -66,6 +66,32 @@ private func skipReason(_ snapshot: PasteboardSnapshot) -> SkipReason? {
     #expect(c.fileURLs.map(\.path) == ["/Users/me/a.png", "/Users/me/b c.pdf"])
 }
 
+@Test func qqImageIsRecognizedAfterSwitchingApps() throws {
+    let png = Data([1, 2, 3])
+    let path = "file:///Users/me/Library/Containers/com.tencent.qq/Data/Library/Application%20Support/QQ/nt_qq_test/nt_data/Pic/2026-12/Ori/abc.png"
+    let snapshot = PasteboardSnapshot(items: [
+        item([T.fileURL: utf8(path), T.png: png]),
+    ], sourceBundleID: "com.apple.Notes")
+    let c = try capture(snapshot)
+    #expect(c.kind == .image)
+    #expect(c.imageData == png)
+    #expect(c.imageType == T.png)
+}
+
+@Test func fileCopiesKeepTheirURLs() throws {
+    let image = item([T.fileURL: utf8("file:///tmp/a.png"), T.tiff: Data([1, 2, 3])])
+    let file = item([T.fileURL: utf8("file:///tmp/b.png"), T.tiff: Data()])
+    let finder = try capture(.init(items: [image], sourceBundleID: "com.apple.finder"))
+    #expect(finder.kind == .file)
+    let emptyImage = try capture(.init(items: [file], sourceBundleID: "com.tencent.qq"))
+    #expect(emptyImage.kind == .file)
+    let pdf = item([T.fileURL: utf8("file:///tmp/report.pdf"), T.tiff: Data([1, 2, 3])])
+    let document = try capture(.init(items: [pdf], sourceBundleID: "com.tencent.qq"))
+    #expect(document.kind == .file)
+    let multiple = try capture(.init(items: [image, file], sourceBundleID: "com.tencent.qq"))
+    #expect(multiple.fileURLs.map(\.path) == ["/tmp/a.png", "/tmp/b.png"])
+}
+
 @Test func imageWithoutTextIsImage() throws {
     let c = try capture(.init(items: [item([T.png: Data([1, 2, 3])])]))
     #expect(c.kind == .image)

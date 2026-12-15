@@ -32,8 +32,12 @@ private func text(_ string: String, at date: Date = .now, from app: String? = ni
                        sourceBundleID: app, sourceName: app, date: date)
 }
 
-/// 一张纯色的 TIFF，宽 w 高 h。
+/// 一张纯色的 TIFF。
 private func tiff(width: Int, height: Int) throws -> Data {
+    try imageData(width: width, height: height, type: .tiff)
+}
+
+private func imageData(width: Int, height: Int, type: UTType) throws -> Data {
     let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                          space: CGColorSpaceCreateDeviceRGB(),
                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -41,7 +45,7 @@ private func tiff(width: Int, height: Int) throws -> Data {
     context.fill(CGRect(x: 0, y: 0, width: width, height: height))
     let image = try #require(context.makeImage())
     let data = NSMutableData()
-    let destination = try #require(CGImageDestinationCreateWithData(data, UTType.tiff.identifier as CFString, 1, nil))
+    let destination = try #require(CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil))
     CGImageDestinationAddImage(destination, image, nil)
     #expect(CGImageDestinationFinalize(destination))
     return data as Data
@@ -141,6 +145,26 @@ private func tiff(width: Int, height: Int) throws -> Data {
 
     #expect(try await t.store.list(filter: .text, limit: 2).map(\.title) == ["t4", "t3"])
     #expect(try await t.store.list(filter: .text, limit: 2, offset: 2).map(\.title) == ["t2", "t1"])
+}
+
+@Test func qqImageSurvivesCacheRemoval() async throws {
+    let t = try TempStore()
+    // QQ 的缓存路径以 .png 结尾，剪切板上标成 TIFF 的数据实际可能是 JPEG。缓存文件在这里不存在。
+    let url = t.directory.appending(path: "abc.png")
+    let jpeg = try imageData(width: 40, height: 30, type: .jpeg)
+    let snapshot = PasteboardSnapshot(items: [
+        .init(types: [T.fileURL, T.tiff], data: [T.fileURL: url.dataRepresentation, T.tiff: jpeg]),
+    ], sourceBundleID: "com.tencent.qq", sourceName: "QQ")
+    try await t.store.record(snapshot)
+
+    let clip = try #require(try await t.store.list().first)
+    #expect(clip.kind == .image)
+    #expect(clip.fileURLs.isEmpty)
+    #expect(clip.thumbnailURL.flatMap { Images.pixelSize($0) } == CGSize(width: 40, height: 30))
+    let stored = try #require(clip.imageURL)
+    let source = try #require(CGImageSourceCreateWithURL(stored as CFURL, nil))
+    #expect(CGImageSourceGetType(source) as String? == T.png)
+    #expect(Images.pixelSize(stored) == CGSize(width: 40, height: 30))
 }
 
 @Test func imagesAreStoredAsPNGFilesAndDeletedWithTheClip() async throws {
