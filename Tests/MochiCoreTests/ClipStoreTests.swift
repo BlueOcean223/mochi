@@ -37,7 +37,7 @@ private func tiff(width: Int, height: Int) throws -> Data {
     try imageData(width: width, height: height, type: .tiff)
 }
 
-private func imageData(width: Int, height: Int, type: UTType) throws -> Data {
+func imageData(width: Int, height: Int, type: UTType, orientation: CGImagePropertyOrientation = .up) throws -> Data {
     let context = try #require(CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
                                          space: CGColorSpaceCreateDeviceRGB(),
                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
@@ -46,7 +46,7 @@ private func imageData(width: Int, height: Int, type: UTType) throws -> Data {
     let image = try #require(context.makeImage())
     let data = NSMutableData()
     let destination = try #require(CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil))
-    CGImageDestinationAddImage(destination, image, nil)
+    CGImageDestinationAddImage(destination, image, [kCGImagePropertyOrientation: orientation.rawValue] as CFDictionary)
     #expect(CGImageDestinationFinalize(destination))
     return data as Data
 }
@@ -147,24 +147,143 @@ private func imageData(width: Int, height: Int, type: UTType) throws -> Data {
     #expect(try await t.store.list(filter: .text, limit: 2, offset: 2).map(\.title) == ["t2", "t1"])
 }
 
-@Test func qqImageSurvivesCacheRemoval() async throws {
+private func imageSnapshot(_ data: [String: Data], from app: String? = nil) -> PasteboardSnapshot {
+    PasteboardSnapshot(items: [.init(types: Array(data.keys), data: data)], sourceBundleID: app)
+}
+
+@Test(arguments: ["com.tencent.qq", "com.tencent.xinWeChat", "org.example.chat", nil])
+func imageWithCacheURLSurvivesWithoutTheFile(app: String?) async throws {
     let t = try TempStore()
-    // QQ 的缓存路径以 .png 结尾，剪切板上标成 TIFF 的数据实际可能是 JPEG。缓存文件在这里不存在。
+    // 微信给 TIFF，QQ 标成 TIFF 的数据实际可能是 JPEG。两者附带的 .png 文件都可能无权读取。
     let url = t.directory.appending(path: "abc.png")
-    let jpeg = try imageData(width: 40, height: 30, type: .jpeg)
-    let snapshot = PasteboardSnapshot(items: [
-        .init(types: [T.fileURL, T.tiff], data: [T.fileURL: url.dataRepresentation, T.tiff: jpeg]),
-    ], sourceBundleID: "com.tencent.qq", sourceName: "QQ")
-    try await t.store.record(snapshot)
+    let data = try imageData(width: 40, height: 30, type: app == "com.tencent.qq" ? .jpeg : .tiff)
+    try await t.store.record(imageSnapshot([T.fileURL: url.dataRepresentation, T.tiff: data], from: app))
 
     let clip = try #require(try await t.store.list().first)
     #expect(clip.kind == .image)
     #expect(clip.fileURLs.isEmpty)
+    #expect(clip.sourceBundleID == app)
     #expect(clip.thumbnailURL.flatMap { Images.pixelSize($0) } == CGSize(width: 40, height: 30))
     let stored = try #require(clip.imageURL)
     let source = try #require(CGImageSourceCreateWithURL(stored as CFURL, nil))
     #expect(CGImageSourceGetType(source) as String? == T.png)
     #expect(Images.pixelSize(stored) == CGSize(width: 40, height: 30))
+}
+
+@Test func mislabeledJPEGIsConvertedToRealPNG() async throws {
+    let t = try TempStore()
+    let jpeg = try imageData(width: 60, height: 40, type: .jpeg)
+    try await t.store.record(imageSnapshot([T.png: jpeg]))
+    let url = try #require(try await t.store.list().first?.imageURL)
+    let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
+    #expect(CGImageSourceGetType(source) as String? == T.png)
+}
+
+@Test func fallsBackToTIFFWhenPNGIsUnusable() async throws {
+    let png = try imageData(width: 40, height: 30, type: .png)
+    let raw = try tiff(width: 40, height: 30)
+    for bad in [Data([1, 2, 3]), Data(png.prefix(50)), png + Data(count: 20_000)] {
+        let t = try TempStore(maxImageBytes: 10_000)
+        try await t.store.record(imageSnapshot([T.png: bad, T.tiff: raw]))
+        let clip = try #require(try await t.store.list().first)
+        #expect(clip.title == "图片 40×30")
+        #expect(clip.imageURL.flatMap { Images.downsample($0, maxPixel: 40) } != nil)
+        #expect(t.imageFiles.count == 2)
+    }
+}
+
+@Test func corruptImageDoesNotCreateAnEmptyPreview() async throws {
+    let t = try TempStore()
+    #expect(try await t.store.record(imageSnapshot([T.png: Data([1, 2, 3])])) == .skipped(.invalidImage))
+    #expect(try await t.store.count() == 0)
+    #expect(t.imageFiles.isEmpty)
+}
+
+@Test(arguments: [UTType.bmp, .gif])
+func singleBitmapFormatIsCaptured(type: UTType) async throws {
+    let t = try TempStore()
+    let data = try imageData(width: 40, height: 30, type: type)
+    #expect(T.captured.contains(type.identifier))
+    try await t.store.record(imageSnapshot([type.identifier: data]))
+    let clip = try #require(try await t.store.list().first)
+    #expect(clip.imageURL.flatMap { Images.pixelSize($0) } == CGSize(width: 40, height: 30))
+}
+
+@Test func keepsAnimationWhenGIFAlsoOffersStillPreview() async throws {
+    let t = try TempStore()
+    let data = NSMutableData()
+    let destination = try #require(CGImageDestinationCreateWithData(data, UTType.gif.identifier as CFString, 2, nil))
+    let raw = try tiff(width: 40, height: 30)
+    let source = try #require(CGImageSourceCreateWithData(raw as CFData, nil))
+    for _ in 0..<2 { CGImageDestinationAddImageFromSource(destination, source, 0, nil) }
+    #expect(CGImageDestinationFinalize(destination))
+    try await t.store.record(imageSnapshot([UTType.gif.identifier: data as Data, T.tiff: raw]))
+    let url = try #require(try await t.store.list().first?.imageURL)
+    let saved = try Data(contentsOf: url)
+    #expect(Images.type(of: saved) == UTType.gif.identifier)
+    #expect(saved == data as Data)
+}
+
+@Test func retainsCompressedOriginalWhenPNGWouldExceedLimit() async throws {
+    let context = try #require(CGContext(data: nil, width: 128, height: 128, bitsPerComponent: 8, bytesPerRow: 0,
+                                        space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue))
+    // 让 PNG 比 JPEG 大。用固定图案，避免随机数导致测试不稳定。
+    for y in 0..<128 {
+        for x in 0..<128 {
+            context.setFillColor(red: CGFloat((x * y) % 256) / 255, green: 0.5, blue: 0.2, alpha: 1)
+            context.fill(CGRect(x: x, y: y, width: 1, height: 1))
+        }
+    }
+    let jpeg = NSMutableData()
+    let destination = try #require(CGImageDestinationCreateWithData(jpeg, T.jpeg as CFString, 1, nil))
+    CGImageDestinationAddImage(destination, try #require(context.makeImage()), [kCGImageDestinationLossyCompressionQuality: 0.4] as CFDictionary)
+    #expect(CGImageDestinationFinalize(destination))
+    let t = try TempStore(maxImageBytes: jpeg.length)
+    try await t.store.record(imageSnapshot([T.jpeg: jpeg as Data]))
+    let clip = try #require(try await t.store.list().first)
+    let url = try #require(clip.imageURL)
+    let saved = try Data(contentsOf: url)
+    #expect(saved == jpeg as Data)
+    #expect(Images.type(of: saved) == T.jpeg)
+    #expect(clip.byteSize == jpeg.length)
+}
+
+@Test func recopyRestoresMissingImageAndKeepsPinnedEntry() async throws {
+    let t = try TempStore()
+    let snapshot = imageSnapshot([T.tiff: try tiff(width: 40, height: 30)])
+    try await t.store.record(snapshot)
+    let first = try #require(try await t.store.list().first)
+    try await t.store.setPinned(true, id: first.id)
+    try await t.store.rename(id: first.id, to: "示意图")
+    try FileManager.default.removeItem(at: #require(first.imageURL))
+    try FileManager.default.removeItem(at: #require(first.thumbnailURL))
+    #expect(try await t.store.record(snapshot) == .bumped(first.id))
+    let saved = try #require(try await t.store.list().first)
+    #expect(saved.isPinned)
+    #expect(saved.customTitle == "示意图")
+    #expect(saved.imageURL.flatMap { Images.pixelSize($0) } == CGSize(width: 40, height: 30))
+    #expect(saved.thumbnailURL.flatMap { Images.pixelSize($0) } == CGSize(width: 40, height: 30))
+}
+
+@Test func imageDeduplicationIgnoresChangingCacheURLs() async throws {
+    let t = try TempStore()
+    let png = try imageData(width: 40, height: 30, type: .png)
+    for name in ["a.png", "b.png"] {
+        let url = t.directory.appending(path: name)
+        try await t.store.record(imageSnapshot([T.fileURL: url.dataRepresentation, T.png: png]))
+    }
+    #expect(try await t.store.count() == 1)
+    #expect(t.imageFiles.count == 2)
+}
+
+@Test func rotatedPhotoSizeMatchesItsPreview() async throws {
+    let t = try TempStore()
+    let jpeg = try imageData(width: 60, height: 40, type: .jpeg, orientation: .right)
+    try await t.store.record(imageSnapshot([T.jpeg: jpeg]))
+    let clip = try #require(try await t.store.list().first)
+    #expect(clip.title == "图片 40×60")
+    #expect(clip.imageURL.flatMap { Images.pixelSize($0) } == CGSize(width: 40, height: 60))
+    #expect(clip.thumbnailURL.flatMap { Images.pixelSize($0) } == CGSize(width: 40, height: 60))
 }
 
 @Test func imagesAreStoredAsPNGFilesAndDeletedWithTheClip() async throws {

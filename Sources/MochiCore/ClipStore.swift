@@ -134,39 +134,47 @@ public actor ClipStore {
     /// 认类型并入库。同样的内容已经有了就挪到最前，更新时间、来源和格式。
     @discardableResult
     public func record(_ snapshot: PasteboardSnapshot) throws -> RecordResult {
-        switch Classifier.classify(snapshot) {
-        case .skip(let reason): .skipped(reason)
-        case .capture(let capture): try add(capture)
+        // 剪切板同一项可能提供多种格式。首选的图片损坏或转完仍太大时，再试其余格式。
+        var remaining = snapshot
+        var imageFailure: SkipReason?
+        while true {
+            switch Classifier.classify(remaining) {
+            case .skip(let reason): return .skipped(imageFailure ?? reason)
+            case .capture(let capture):
+                let result = try add(capture)
+                guard case .skipped(let reason) = result, let type = capture.imageType else { return result }
+                remaining.items[0].data[type] = nil
+                imageFailure = imageFailure ?? reason
+            }
         }
     }
 
     @discardableResult
     public func add(_ capture: Capture) throws -> RecordResult {
         let hash = capture.contentHash
-        if let id = try existingID(hash: hash) {
-            try db.transaction {
-                try db.prepare("UPDATE clips SET last_copied_at = ?1, source_bundle_id = ?2, source_name = ?3 WHERE id = ?4")
-                    .bind(.double(capture.date.timeIntervalSince1970), optional(capture.sourceBundleID),
-                          optional(capture.sourceName), .int(id))
-                    .run()
-                try replaceFormats(of: id, with: capture.formats)
-            }
-            return .bumped(id)
-        }
-
+        let existing = try existingClip(hash: hash)
         var image: SavedImage?
-        if capture.kind == .image, let data = capture.imageData {
-            guard let saved = try saveImage(data, type: capture.imageType, name: hash) else { return .skipped(.tooLarge) }
-            image = saved
-        }
         do {
-            let id = try db.transaction {
+            // 如果原图被移走，再复制时补回原记录，保留置顶和改名。
+            if capture.kind == .image {
+                guard let data = capture.imageData else { return .skipped(.invalidImage) }
+                let saved = existing?.file.map { imagesDirectory.appending(path: $0) }
+                if saved.map({ FileManager.default.fileExists(atPath: $0.path) }) != true {
+                    image = try saveImage(data, name: hash)
+                }
+            }
+            return try db.transaction {
+                if let id = existing?.id {
+                    try bump(id, with: capture, restoredImage: image)
+                    return .bumped(id)
+                }
                 try insert(capture, hash: hash, image: image)
                 let id = db.lastInsertRowID
                 try replaceFormats(of: id, with: capture.formats)
-                return id
+                return .inserted(id)
             }
-            return .inserted(id)
+        } catch let reason as SkipReason {
+            return .skipped(reason)
         } catch {
             if let image {
                 try? FileManager.default.removeItem(at: imagesDirectory.appending(path: image.file))
@@ -176,9 +184,24 @@ public actor ClipStore {
         }
     }
 
-    private func existingID(hash: String) throws -> Int64? {
-        let statement = try db.prepare("SELECT id FROM clips WHERE hash = ?1").bind(.text(hash))
-        return try statement.step() ? statement.int(0) : nil
+    private func bump(_ id: Int64, with capture: Capture, restoredImage: SavedImage?) throws {
+        try db.prepare("UPDATE clips SET last_copied_at = ?1, source_bundle_id = ?2, source_name = ?3 WHERE id = ?4")
+            .bind(.double(capture.date.timeIntervalSince1970), optional(capture.sourceBundleID), optional(capture.sourceName), .int(id))
+            .run()
+        if let image = restoredImage {
+            try db.prepare("""
+                UPDATE clips SET image_file = ?1, image_width = ?2, image_height = ?3, byte_size = ?4, title = ?5
+                WHERE id = ?6
+                """)
+                .bind(.text(image.file), .int(Int64(image.width)), .int(Int64(image.height)), .int(Int64(image.byteSize)),
+                      .text(image.title), .int(id)).run()
+        }
+        try replaceFormats(of: id, with: capture.formats)
+    }
+
+    private func existingClip(hash: String) throws -> (id: Int64, file: String?)? {
+        let statement = try db.prepare("SELECT id, image_file FROM clips WHERE hash = ?1").bind(.text(hash))
+        return try statement.step() ? (statement.int(0), statement.text(1)) : nil
     }
 
     private func insert(_ capture: Capture, hash: String, image: SavedImage?) throws {
@@ -197,7 +220,7 @@ public actor ClipStore {
             byteSize = text.utf8.count
             characterCount = .int(Int64(text.count))
         case .image:
-            title = image.map { "图片 \($0.width)×\($0.height)" } ?? "图片"
+            title = image?.title ?? "图片"
             search = ""
             byteSize = image?.byteSize ?? capture.imageData?.count ?? 0
         case .file:
@@ -234,38 +257,35 @@ public actor ClipStore {
         let width: Int
         let height: Int
         let byteSize: Int
+
+        var title: String { "图片 \(width)×\(height)" }
     }
 
-    /// 图片存成 PNG 文件（截图常见的 TIFF 能小好几倍），数据库里只记文件名。转不了的原样存。
-    /// 存下来的文件超过 `maxImageBytes` 时不存，返回 nil。
-    private func saveImage(_ data: Data, type: String?, name: String) throws -> SavedImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            throw DatabaseError(message: "图片数据读不出来")
+    /// 优先存 PNG，截图常见的 TIFF 能小好几倍。多帧图片、转不了或转完超限的图片保留原格式。
+    private func saveImage(_ data: Data, name: String) throws -> SavedImage {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let type = Images.type(of: source), let size = Images.pixelSize(source) else {
+            throw SkipReason.invalidImage
         }
-        let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
-        let width = properties?[kCGImagePropertyPixelWidth] as? Int ?? 0
-        let height = properties?[kCGImagePropertyPixelHeight] as? Int ?? 0
 
         var output = data
-        var ext = type.flatMap { UTType($0)?.preferredFilenameExtension } ?? "img"
-        if type != PasteboardTypes.png {
+        var ext = UTType(type)?.preferredFilenameExtension ?? "img"
+        if type != PasteboardTypes.png, CGImageSourceGetCount(source) == 1 {
             let png = NSMutableData()
             if let destination = CGImageDestinationCreateWithData(png, UTType.png.identifier as CFString, 1, nil) {
                 CGImageDestinationAddImageFromSource(destination, source, 0, nil)
-                if CGImageDestinationFinalize(destination) {
+                if CGImageDestinationFinalize(destination), png.length <= maxImageBytes {
                     output = png as Data
                     ext = "png"
                 }
             }
         }
-        guard output.count <= maxImageBytes else { return nil }
+        guard output.count <= maxImageBytes else { throw SkipReason.tooLarge }
+        guard let thumbnail = Images.downsample(source, maxPixel: Self.thumbnailPixels) else { throw SkipReason.invalidImage }
         let file = "\(name.prefix(32)).\(ext)"
         try output.write(to: imagesDirectory.appending(path: file), options: .atomic)
-        // 小图存不下来不要紧，列表显示时会再生成。
-        if let thumbnail = Images.downsample(data, maxPixel: Self.thumbnailPixels) {
-            Images.writePNG(thumbnail, to: imagesDirectory.appending(path: Self.thumbnailFile(for: file)))
-        }
-        return SavedImage(file: file, width: width, height: height, byteSize: output.count)
+        Images.writePNG(thumbnail, to: imagesDirectory.appending(path: Self.thumbnailFile(for: file)))
+        return SavedImage(file: file, width: Int(size.width), height: Int(size.height), byteSize: output.count)
     }
 
     static func thumbnailFile(for imageFile: String) -> String {
@@ -413,7 +433,7 @@ public actor ClipStore {
     public func editText(id: Int64, to text: String) throws {
         let hash = Capture(kind: .text, text: text, date: .now).contentHash
         try db.transaction {
-            if let other = try existingID(hash: hash), other != id {
+            if let other = try existingClip(hash: hash)?.id, other != id {
                 try db.prepare("DELETE FROM clips WHERE id = ?1").bind(.int(other)).run()
             }
             try db.prepare("""

@@ -1,7 +1,6 @@
 import AppKit
 import MochiCore
 import Observation
-import UniformTypeIdentifiers
 
 /// 列表里的组。顺序就是显示的顺序。
 enum ClipSection: Int, CaseIterable {
@@ -596,7 +595,7 @@ struct EnterKeys {
                 }
             case .file:
                 // 只有一个文件、而且是图片时显示图片本身。
-                if clip.fileURLs.count == 1, let url = clip.fileURLs.first, isImageFile(url),
+                if clip.fileURLs.count == 1, let url = clip.fileURLs.first, Images.isImageFile(url),
                    let image = await ImageQueue.previews.downsample(url, maxPixel: Self.previewPixels) {
                     content = .image(image)
                 } else {
@@ -607,10 +606,6 @@ struct EnterKeys {
             preview = Preview(clipID: clip.id, content: content)
         }
     }
-}
-
-private func isImageFile(_ url: URL) -> Bool {
-    UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) ?? false
 }
 
 /// 按系统的分词数词，中文按词算（ICU 的词典分词）。几 MB 的文本要数一会儿，放到后台。

@@ -1,8 +1,26 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import UniformTypeIdentifiers
 
 public enum Images {
+    /// 只看扩展名，文件可能已不存在或无权读取。
+    public static func isImageFile(_ url: URL) -> Bool {
+        UTType(filenameExtension: url.pathExtension)?.conforms(to: .image) ?? false
+    }
+
+    /// 剪切板的类型和文件后缀都可能标错，按内容识别。
+    public static func type(of data: Data) -> String? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return type(of: source)
+    }
+
+    static func type(of source: CGImageSource) -> String? {
+        guard let type = CGImageSourceGetType(source) as String?, UTType(type)?.conforms(to: .image) == true,
+              CGImageSourceGetCount(source) > 0 else { return nil }
+        return type
+    }
+
     /// 长边不超过 `maxPixel` 的图（不放大），按 EXIF 方向转正，画在自己的位图里。
     ///
     /// 不用 `CGImageSourceCreateThumbnailAtIndex`：它给的图背后挂着 ImageIO 的解码缓存（每张几 MB，最多留 30 来张），
@@ -22,10 +40,14 @@ public enum Images {
 
     /// 转正以后的像素尺寸，只读文件头，不解码。
     public static func pixelSize(_ url: URL) -> CGSize? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary),
-              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        return pixelSize(source)
+    }
+
+    static func pixelSize(_ source: CGImageSource) -> CGSize? {
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+              let height = properties[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0 else { return nil }
         let orientation = (properties[kCGImagePropertyOrientation] as? UInt32).flatMap(CGImagePropertyOrientation.init) ?? .up
         return swapsSides(orientation) ? CGSize(width: height, height: width) : CGSize(width: width, height: height)
     }
@@ -40,10 +62,11 @@ public enum Images {
         return (try? (data as Data).write(to: url, options: .atomic)) != nil
     }
 
-    private static func downsample(_ source: CGImageSource, maxPixel: Int) -> CGImage? {
+    static func downsample(_ source: CGImageSource, maxPixel: Int) -> CGImage? {
         guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let width = properties[kCGImagePropertyPixelWidth] as? Int,
-              let height = properties[kCGImagePropertyPixelHeight] as? Int else { return nil }
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= Int.max / height else { return nil }
         var factor = 1
         while factor < 8, (width / factor) * (height / factor) > 16_000_000, max(width, height) / (factor * 2) >= maxPixel {
             factor *= 2

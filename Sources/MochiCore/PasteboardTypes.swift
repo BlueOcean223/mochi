@@ -9,8 +9,14 @@ public enum PasteboardTypes {
     public static let tiff = "public.tiff"
     public static let jpeg = "public.jpeg"
     public static let heic = "public.heic"
+    public static let gif = "com.compuserve.gif"
+    public static let webP = "org.webmproject.webp"
+    public static let bmp = "com.microsoft.bmp"
+    public static let heif = "public.heif"
+    public static let avif = "public.avif"
 
-    public static let images = [png, tiff, jpeg, heic]
+    /// GIF 可能同时带一张静态预览，先取动图。
+    public static let images = [gif, png, tiff, jpeg, heic, heif, webP, avif, bmp]
 
     /// 读剪切板时要读数据的类型。其余类型只看名字、不读数据：有的应用要等读的时候才生成数据，
     /// 可能很慢也很大，比如 Safari 的网页存档（`com.apple.webarchive`）能有几十 MB。

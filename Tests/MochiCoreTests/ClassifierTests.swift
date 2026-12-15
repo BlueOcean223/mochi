@@ -66,9 +66,9 @@ private func skipReason(_ snapshot: PasteboardSnapshot) -> SkipReason? {
     #expect(c.fileURLs.map(\.path) == ["/Users/me/a.png", "/Users/me/b c.pdf"])
 }
 
-@Test func qqImageIsRecognizedAfterSwitchingApps() throws {
-    let png = Data([1, 2, 3])
-    let path = "file:///Users/me/Library/Containers/com.tencent.qq/Data/Library/Application%20Support/QQ/nt_qq_test/nt_data/Pic/2026-12/Ori/abc.png"
+@Test func imageIsRecognizedAfterSwitchingApps() throws {
+    let png = try imageData(width: 40, height: 30, type: .png)
+    let path = "file:///tmp/abc.png"
     let snapshot = PasteboardSnapshot(items: [
         item([T.fileURL: utf8(path), T.png: png]),
     ], sourceBundleID: "com.apple.Notes")
@@ -79,17 +79,25 @@ private func skipReason(_ snapshot: PasteboardSnapshot) -> SkipReason? {
 }
 
 @Test func fileCopiesKeepTheirURLs() throws {
-    let image = item([T.fileURL: utf8("file:///tmp/a.png"), T.tiff: Data([1, 2, 3])])
+    let tiff = try imageData(width: 40, height: 30, type: .tiff)
+    let image = item([T.fileURL: utf8("file:///tmp/a.png"), T.tiff: tiff])
     let file = item([T.fileURL: utf8("file:///tmp/b.png"), T.tiff: Data()])
-    let finder = try capture(.init(items: [image], sourceBundleID: "com.apple.finder"))
+    let finder = try capture(.init(items: [item([T.fileURL: utf8("file:///tmp/a.png")])], sourceBundleID: "com.apple.finder"))
     #expect(finder.kind == .file)
+    let broken = try capture(.init(items: [item([T.fileURL: utf8("file:///tmp/a.png"), T.tiff: Data([1, 2, 3])])]))
+    #expect(broken.kind == .file)
     let emptyImage = try capture(.init(items: [file], sourceBundleID: "com.tencent.qq"))
     #expect(emptyImage.kind == .file)
-    let pdf = item([T.fileURL: utf8("file:///tmp/report.pdf"), T.tiff: Data([1, 2, 3])])
+    let pdf = item([T.fileURL: utf8("file:///tmp/report.pdf"), T.tiff: tiff])
     let document = try capture(.init(items: [pdf], sourceBundleID: "com.tencent.qq"))
     #expect(document.kind == .file)
     let multiple = try capture(.init(items: [image, file], sourceBundleID: "com.tencent.qq"))
     #expect(multiple.fileURLs.map(\.path) == ["/tmp/a.png", "/tmp/b.png"])
+}
+
+@Test func blankTextDoesNotHideAnImage() throws {
+    let snapshot = PasteboardSnapshot(items: [item([T.plainText: utf8(" \n\t "), T.png: Data([1, 2, 3])])])
+    #expect(try capture(snapshot).kind == .image)
 }
 
 @Test func imageWithoutTextIsImage() throws {
@@ -128,6 +136,14 @@ private func skipReason(_ snapshot: PasteboardSnapshot) -> SkipReason? {
     let big = Data(count: Classifier.maxImageBytes + 1)
     let c = try capture(.init(items: [item([T.tiff: big])]))
     #expect(c.kind == .image)
+}
+
+@Test func rawSizeLimitAppliesToEachRepresentation() throws {
+    let oversized = Data(count: Classifier.maxRawImageBytes + 1)
+    let tiff = try imageData(width: 40, height: 30, type: .tiff)
+    let snapshot = PasteboardSnapshot(items: [item([T.png: oversized, T.tiff: tiff])])
+    #expect(try capture(snapshot).imageType == T.tiff)
+    #expect(skipReason(.init(items: [item([T.png: oversized])])) == .tooLarge)
 }
 
 @Test func sameTextSameHashRegardlessOfFormat() throws {

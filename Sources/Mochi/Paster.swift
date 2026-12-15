@@ -54,7 +54,7 @@ final class Paster {
     }
 
     /// 写回剪切板。文本带上存下的 RTF、HTML、网址（`plainText` 时只写纯文本，`format` 时只写这一种）；
-    /// 图片写 PNG；文件写文件 URL（`plainText` 时写路径，一行一个）。写完挪到历史最前，和再复制一遍一样。
+    /// 图片按实际格式写回；文件写文件 URL（`plainText` 时写路径，一行一个）。写完挪到历史最前，和再复制一遍一样。
     /// `newline`（按顺序粘贴）：文本只写纯文本，末尾没有换行就加一个。`touches` 为 false 时不挪到最前（按顺序粘贴）。
     func write(_ clip: Clip, plainText: Bool = false, format: String? = nil, newline: Bool = false, touches: Bool = true) async -> Outcome {
         let item = NSPasteboardItem()
@@ -77,7 +77,9 @@ final class Paster {
                 }
             case .image:
                 guard let url = clip.imageURL else { return .failed }
-                item.setData(try Data(contentsOf: url), forType: .png)
+                let data = try Data(contentsOf: url)
+                guard let type = Images.type(of: data),
+                      item.setData(data, forType: NSPasteboard.PasteboardType(type)) else { return .failed }
             case .file:
                 urls = clip.fileURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
                 if urls.count < clip.fileURLs.count {
