@@ -265,6 +265,93 @@ func singleBitmapFormatIsCaptured(type: UTType) async throws {
     #expect(saved.thumbnailURL.flatMap { Images.pixelSize($0) } == CGSize(width: 40, height: 30))
 }
 
+private func files(_ urls: [URL]) -> PasteboardSnapshot {
+    PasteboardSnapshot(items: urls.map { .init(types: [T.fileURL], data: [T.fileURL: $0.dataRepresentation]) })
+}
+
+@Test func temporaryVideoSurvivesSourceRemovalAndReopening() async throws {
+    let t = try TempStore()
+    let movie = t.directory.appending(path: "聊天 视频.mp4")
+    let bytes = Data("video payload".utf8)
+    try bytes.write(to: movie)
+    try await t.store.record(files([movie]))
+    try FileManager.default.removeItem(at: movie)
+    let reopened = try ClipStore(directory: t.directory)
+    let clip = try #require(try await reopened.list().first)
+    #expect(clip.kind == .file)
+    #expect(clip.fileURLs == [movie])
+    let saved = try #require(try await reopened.filesForPaste(clip).first)
+    #expect(saved.lastPathComponent == movie.lastPathComponent)
+    #expect(try Data(contentsOf: saved) == bytes)
+    try await reopened.delete(id: clip.id)
+    #expect(!FileManager.default.fileExists(atPath: saved.path))
+}
+
+@Test func videoCopiesAreLimitedToLocalTemporaryAndAppFiles() {
+    let container = URL.libraryDirectory.appending(path: "Containers/org.example.chat/Data/Documents/temp")
+    #expect(VideoCache.needsCopy(container.appending(path: "chat.MP4")))
+    #expect(VideoCache.needsCopy(container.appending(path: "chat.mov")))
+    #expect(!VideoCache.needsCopy(container.appending(path: "report.pdf")))
+    #expect(!VideoCache.needsCopy(URL.moviesDirectory.appending(path: "movie.mp4")))
+    #expect(!VideoCache.needsCopy(URL(string: "file://server/tmp/chat.mp4")!))
+}
+
+@Test func protectedClipboardDoesNotSaveTemporaryVideo() async throws {
+    let t = try TempStore()
+    let url = t.directory.appending(path: "private.mp4")
+    try Data([1, 2]).write(to: url)
+    var snapshot = files([url])
+    snapshot.items[0].types.append("org.nspasteboard.ConcealedType")
+    #expect(try await t.store.record(snapshot) == .skipped(.marked("org.nspasteboard.ConcealedType")))
+    #expect(!FileManager.default.fileExists(atPath: t.directory.appending(path: "videos").path))
+}
+
+@Test func oldVideoEntryCanBeRecoveredOnPasteAndPurged() async throws {
+    let t = try TempStore()
+    let url = t.directory.appending(path: "old.mp4")
+    // 旧记录只有路径，模拟记录时还无法读取文件，粘贴时才可用。
+    try await t.store.record(files([url]))
+    let clip = try #require(try await t.store.list().first)
+    #expect(try await t.store.filesForPaste(clip).isEmpty)
+    try Data([1, 2, 3]).write(to: url)
+    let saved = try #require(try await t.store.filesForPaste(clip).first)
+    #expect(saved != url)
+    try await t.store.setPinned(true, id: clip.id)
+    #expect(try await t.store.purge(before: .distantFuture) == 0)
+    #expect(try Data(contentsOf: saved) == Data([1, 2, 3]))
+    try await t.store.setPinned(false, id: clip.id)
+    #expect(try await t.store.purge(before: .distantFuture) == 1)
+    #expect(try await t.store.filesForPaste(clip).isEmpty)
+    #expect(!FileManager.default.fileExists(atPath: saved.path))
+    #expect(try Data(contentsOf: url) == Data([1, 2, 3]))
+}
+
+@Test func repeatedVideoCopyRefreshesBytesAndKeepsOtherFilesInOrder() async throws {
+    let t = try TempStore()
+    let a = t.directory.appending(path: "one")
+    let b = t.directory.appending(path: "two")
+    for folder in [a, b] { try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true) }
+    let first = a.appending(path: "same.mov"), last = b.appending(path: "same.mov")
+    let pdf = t.directory.appending(path: "report.pdf")
+    try Data([1]).write(to: first)
+    try Data([2]).write(to: pdf)
+    try Data([3]).write(to: last)
+    let snapshot = files([first, pdf, last])
+    try await t.store.record(snapshot)
+    let clip = try #require(try await t.store.list().first)
+    try Data([4]).write(to: first)
+    #expect(try await t.store.record(snapshot) == .bumped(clip.id))
+    let urls = try await t.store.filesForPaste(clip)
+    #expect(urls.map(\.lastPathComponent) == ["same.mov", "report.pdf", "same.mov"])
+    #expect(urls[1] == pdf)
+    #expect(try urls.map { try Data(contentsOf: $0) } == [Data([4]), Data([2]), Data([3])])
+    try await t.store.deleteAllUnpinned()
+    #expect(!FileManager.default.fileExists(atPath: urls[0].path))
+    #expect(!FileManager.default.fileExists(atPath: urls[2].path))
+    #expect(try Data(contentsOf: first) == Data([4]))
+    #expect(try Data(contentsOf: last) == Data([3]))
+}
+
 @Test func imageDeduplicationIgnoresChangingCacheURLs() async throws {
     let t = try TempStore()
     let png = try imageData(width: 40, height: 30, type: .png)

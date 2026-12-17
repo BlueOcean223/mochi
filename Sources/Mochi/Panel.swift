@@ -590,6 +590,9 @@ final class PanelController: NSObject, NSWindowDelegate {
             switch await paster.write(clip, plainText: plainText, format: format) {
             case .written:
                 break
+            case .notice(let message):
+                hud.show(message)
+                return
             case .failed:
                 hud.show("没能写进剪切板")
                 return

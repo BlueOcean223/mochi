@@ -10,6 +10,8 @@ final class Paster {
         case written
         /// 文件条目里有的文件不在了；一个都不在时什么都没写。
         case missingFiles(missing: Int, total: Int)
+        /// 已经取消，或需要手动粘贴。显示提示并停止发送 ⌘V。
+        case notice(String)
         case failed
     }
 
@@ -60,6 +62,7 @@ final class Paster {
         let item = NSPasteboardItem()
         var outcome = Outcome.written
         var urls: [URL] = []
+        var pasteTarget: NSRunningApplication?
         do {
             switch clip.kind {
             case .text:
@@ -81,7 +84,19 @@ final class Paster {
                 guard let type = Images.type(of: data),
                       item.setData(data, forType: NSPasteboard.PasteboardType(type)) else { return .failed }
             case .file:
-                urls = clip.fileURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
+                if !plainText, recorder.containsOriginalFiles(clip) {
+                    return await finish(.written, clip: clip, touches: touches)
+                }
+                if plainText {
+                    urls = clip.fileURLs.filter { FileManager.default.fileExists(atPath: $0.path) }
+                } else {
+                    let change = pasteboard.changeCount
+                    pasteTarget = NSWorkspace.shared.frontmostApplication
+                    urls = try await filesForPaste(clip)
+                    guard pasteboard.changeCount == change else {
+                        return .notice("剪切板已变化，请重新选择要粘贴的文件")
+                    }
+                }
                 if urls.count < clip.fileURLs.count {
                     outcome = .missingFiles(missing: clip.fileURLs.count - urls.count, total: clip.fileURLs.count)
                 }
@@ -91,6 +106,10 @@ final class Paster {
                     urls = []
                 }
             }
+        } catch is CancellationError {
+            return .notice("未授权读取视频")
+        } catch is VideoAccessError {
+            return .notice("无法读取视频，请从原应用另存后复制")
         } catch {
             log.error("read clip for paste failed: \(error, privacy: .public)")
             return .failed
@@ -100,6 +119,46 @@ final class Paster {
         let ok = urls.isEmpty ? pasteboard.writeObjects([item]) : pasteboard.writeObjects(urls as [NSURL])
         recorder.ignoreCurrentChange()
         guard ok else { return .failed }
+        let result = await finish(outcome, clip: clip, touches: touches)
+        if let target = pasteTarget, !target.isActive {
+            return .notice("文件已复制，请回到目标应用按 ⌘V")
+        }
+        return result
+    }
+
+    private func filesForPaste(_ clip: Clip) async throws -> [URL] {
+        var authorized: URL?
+        var requested = Set<String>()
+        while true {
+            do {
+                return try await store.filesForPaste(clip, authorized: authorized)
+            } catch let error as VideoAccessError {
+                guard requested.insert(error.url.path).inserted else { throw error }
+                authorized = try await selectVideo(error)
+            }
+        }
+    }
+
+    private func selectVideo(_ error: VideoAccessError) async throws -> URL {
+        let original = error.url
+        let target = NSWorkspace.shared.frontmostApplication
+        let panel = NSOpenPanel()
+        panel.directoryURL = original.deletingLastPathComponent()
+        panel.nameFieldStringValue = original.lastPathComponent
+        panel.message = "Mochi 无法读取原视频。请选择「\(original.lastPathComponent)」，允许保存一份副本用于粘贴。删除历史记录时会一起删除副本。"
+        panel.prompt = "允许读取"
+        NSApp.activate()
+        let response = panel.runModal()
+        if let target, target != .current {
+            target.activate()
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        guard response == .OK, let url = panel.url else { throw CancellationError() }
+        guard error.matches(url) else { throw error }
+        return url
+    }
+
+    private func finish(_ outcome: Outcome, clip: Clip, touches: Bool) async -> Outcome {
         guard touches else { return outcome }
         do {
             try await store.touch(id: clip.id)

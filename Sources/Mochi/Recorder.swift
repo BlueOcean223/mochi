@@ -11,6 +11,7 @@ final class Recorder {
     private let settings: Settings
     private let pasteboard: NSPasteboard
     private var lastChangeCount = 0
+    private var originalFiles: (change: Int, id: Int64)?
     private var timers: [Timer] = []
 
     init(store: ClipStore, settings: Settings, pasteboard: NSPasteboard) {
@@ -35,6 +36,13 @@ final class Recorder {
         lastChangeCount = pasteboard.changeCount
     }
 
+    /// 原应用放在剪切板上的文件可能还带有临时读取授权。只要还是这次复制，就直接用它。
+    func containsOriginalFiles(_ clip: Clip) -> Bool {
+        guard clip.kind == .file, let originalFiles, originalFiles.id == clip.id,
+              originalFiles.change == pasteboard.changeCount else { return false }
+        return clip.fileURLs.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
     private func schedule(every interval: TimeInterval, tolerance: TimeInterval, _ action: @escaping @MainActor () -> Void) -> Timer {
         let timer = Timer(timeInterval: interval, repeats: true) { _ in MainActor.assumeIsolated(action) }
         timer.tolerance = tolerance
@@ -54,9 +62,13 @@ final class Recorder {
             return
         }
         let snapshot = read(sourceBundleID: app?.bundleIdentifier, sourceName: app?.localizedName)
-        Task { [store] in
+        Task { [weak self, store] in
             do {
                 let result = try await store.record(snapshot)
+                if let self, let id = result.clipID, self.pasteboard.changeCount == count,
+                   snapshot.items.allSatisfy({ $0.data[PasteboardTypes.fileURL] != nil }) {
+                    self.originalFiles = (count, id)
+                }
                 log.debug("record: \(String(describing: result), privacy: .public)")
             } catch {
                 log.error("record failed: \(error, privacy: .public)")

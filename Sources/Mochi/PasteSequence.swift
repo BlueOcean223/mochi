@@ -66,6 +66,9 @@ final class PasteSequence {
         writtenChangeCount = pasteboard.changeCount
         lastID = clip.id
         switch outcome {
+        case .notice(let message):
+            hud.show(message)
+            return
         case .failed:
             hud.show("没能写进剪切板")
         case .missingFiles(let missing, let total) where missing == total:

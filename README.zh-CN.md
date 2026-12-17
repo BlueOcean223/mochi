@@ -88,7 +88,9 @@ open build/Mochi.app
 
 ## 数据在哪
 
-剪切板历史存在 `~/Library/Application Support/com.blueocean223.mochi/`：一个 SQLite 数据库和一个图片文件夹。想从头来，退出 Mochi 后删掉这个文件夹。
+剪切板历史保存在 `~/Library/Application Support/com.blueocean223.mochi/`，包括 SQLite 数据库、图片和视频副本。想从头来，退出 Mochi 后删掉这个文件夹。
+
+从应用容器、缓存或临时目录复制视频时，Mochi 会尝试在本机保留一份副本。首次从历史粘贴受保护的视频时，可能需要在文件选择框中选中原视频，允许 Mochi 读取。删除记录或记录到期时，Mochi 会一起清理副本。如果原文件已被清理且没有副本，需要从来源应用重新复制。
 
 ## 代码结构
 

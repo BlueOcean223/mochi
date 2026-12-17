@@ -41,12 +41,20 @@ public enum RecordResult: Sendable, Equatable {
     /// 同样的内容已经有了，挪到最前。
     case bumped(Int64)
     case skipped(SkipReason)
+
+    public var clipID: Int64? {
+        switch self {
+        case .inserted(let id), .bumped(let id): id
+        case .skipped: nil
+        }
+    }
 }
 
-/// 剪切板历史：一个 SQLite 文件加一个图片目录。
+/// 剪切板历史，包含 SQLite 数据库、图片和临时视频的副本。
 public actor ClipStore {
     private let db: Database
     private let imagesDirectory: URL
+    private let videos: VideoCache
     /// 存下来的图片文件的上限，转成 PNG 以后再比。测试里可以调小。
     private let maxImageBytes: Int
 
@@ -61,6 +69,7 @@ public actor ClipStore {
     public init(directory: URL, maxImageBytes: Int = Classifier.maxImageBytes) throws {
         self.maxImageBytes = maxImageBytes
         imagesDirectory = directory.appending(path: "images", directoryHint: .isDirectory)
+        videos = VideoCache(directory: directory.appending(path: "videos", directoryHint: .isDirectory))
         try FileManager.default.createDirectory(at: imagesDirectory, withIntermediateDirectories: true)
         db = try Database(path: directory.appending(path: "mochi.sqlite").path)
         try db.execute("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
@@ -163,7 +172,7 @@ public actor ClipStore {
                     image = try saveImage(data, name: hash)
                 }
             }
-            return try db.transaction {
+            let result: RecordResult = try db.transaction {
                 if let id = existing?.id {
                     try bump(id, with: capture, restoredImage: image)
                     return .bumped(id)
@@ -173,6 +182,10 @@ public actor ClipStore {
                 try replaceFormats(of: id, with: capture.formats)
                 return .inserted(id)
             }
+            if capture.kind == .file, let id = result.clipID {
+                videos.record(capture.fileURLs, id: id)
+            }
+            return result
         } catch let reason as SkipReason {
             return .skipped(reason)
         } catch {
@@ -303,6 +316,14 @@ public actor ClipStore {
     }
 
     // MARK: - 读
+
+    /// 只在粘贴时换成视频副本。弹窗授权期间历史可能被清理，先核实这条记录还在。
+    public func filesForPaste(_ clip: Clip, authorized: URL? = nil) throws -> [URL] {
+        guard clip.kind == .file else { return [] }
+        let hash = Capture(kind: .file, fileURLs: clip.fileURLs, date: clip.firstCopiedAt).contentHash
+        guard try existingClip(hash: hash)?.id == clip.id else { return [] }
+        return try videos.forPaste(clip.fileURLs, id: clip.id, authorized: authorized)
+    }
 
     /// 一页列表：置顶的在前（后置顶的在上），其余按最近复制的时间。
     /// `query` 不区分大小写地匹配文本内容、文件名和起的名字；`filter` 为 nil 表示全部类型。
@@ -497,19 +518,25 @@ public actor ClipStore {
         try deleteClips(where: "pinned_at IS NULL AND last_copied_at < ?1", .double(date.timeIntervalSince1970))
     }
 
-    /// 删行，连同它们的图片文件。格式跟着外键一起删。
+    /// 删行，连同图片和视频副本。格式跟着外键一起删。
     @discardableResult
     private func deleteClips(where condition: String, _ values: SQLValue...) throws -> Int {
-        let (files, deleted) = try db.transaction {
-            let select = try db.prepare("SELECT image_file FROM clips WHERE (\(condition)) AND image_file IS NOT NULL")
+        let (files, fileIDs, deleted) = try db.transaction {
+            let select = try db.prepare("""
+                SELECT image_file, id FROM clips
+                WHERE (\(condition)) AND (image_file IS NOT NULL OR kind = \(ClipKind.file.rawValue))
+                """)
                 .bind(values)
             var files: [String] = []
+            var fileIDs: [Int64] = []
             while try select.step() {
                 if let file = select.text(0) { files.append(file) }
+                else { fileIDs.append(select.int(1)) }
             }
             try db.prepare("DELETE FROM clips WHERE \(condition)").bind(values).run()
-            return (files, db.changes)
+            return (files, fileIDs, db.changes)
         }
+        for id in fileIDs { videos.remove(id) }
         for file in files {
             try? FileManager.default.removeItem(at: imagesDirectory.appending(path: file))
             try? FileManager.default.removeItem(at: imagesDirectory.appending(path: Self.thumbnailFile(for: file)))

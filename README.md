@@ -90,7 +90,9 @@ The app icon is drawn by `scripts/icon.swift`.
 
 ## Where the data is
 
-History is stored in `~/Library/Application Support/com.blueocean223.mochi/`: one SQLite database and a folder of images. Quit Mochi and delete that folder to start over.
+Mochi stores its SQLite database, images and video copies in `~/Library/Application Support/com.blueocean223.mochi/`. Quit Mochi and delete that folder to start over.
+
+When you copy a video from an app container, cache or temporary folder, Mochi tries to keep a local copy. The first time you paste a protected video from history, you may need to select the original in the file picker to grant read access. Mochi removes the copy when you delete the entry or it expires. If the original is gone and no copy was saved, copy the video again from the source app.
 
 ## Project layout
 
